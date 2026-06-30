@@ -1,7 +1,11 @@
 /**
- * IntelliModel Workflow API Client
- * Talks to backend/api_server.py running on port 9000.
- * Every function is fully typed against the server's response shapes.
+ * IntelliModel API client (v2 — runtime-backed).
+ * Talks to backend/intellimodel/api.py on port 9000.
+ *
+ * The pipeline is a single LangGraph run driven by human-in-the-loop decisions:
+ * the server reports the stage it has reached and, when it needs input, an
+ * `awaiting` decision type plus a `pending` payload. The UI answers via the
+ * matching submit endpoint, and can `rewind` to any earlier stage.
  */
 
 export const API_BASE =
@@ -9,155 +13,126 @@ export const API_BASE =
   "http://localhost:9000";
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
-
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, init);
+  const res = await fetch(`${API_BASE}${path}`, { credentials: "include", ...init });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
       const body = await res.json();
       detail = body.detail ?? body.message ?? detail;
     } catch {
-      /* ignore parse failure */
+      /* ignore */
     }
     throw new Error(detail);
   }
   return res.json() as Promise<T>;
 }
 
-async function authRequest<T>(path: string, init?: RequestInit): Promise<T> {
+function json<T>(path: string, body: unknown, method = "POST"): Promise<T> {
   return request<T>(path, {
-    ...init,
-    credentials: init?.credentials ?? "include",
-  });
-}
-
-function json(path: string, body: unknown, method = "POST") {
-  return request(path, {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 }
 
-// ─── Response types ───────────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
+export type TaskType = "regression" | "classification" | "forecasting";
+
+export type Stage =
+  | "uploaded" | "starting" | "profiled" | "clarified" | "preprocessed"
+  | "recommended" | "validated" | "improved" | "trained" | "deployed" | "error";
+
+export type AwaitingType =
+  | "clarify" | "model_selection" | "validation_review"
+  | "improvement_confirm" | "deploy" | null;
+
+export interface ModelRec {
+  name: string;
+  reason: string;
+  hyperparameters?: Record<string, unknown>;
+}
+
+export type Metrics = Record<string, number | boolean | null>;
+
+export interface ValidationResult {
+  model_name: string;
+  task_type?: TaskType;
+  metrics: Metrics;
+  code_path?: string | null;
+  overfitting_detected?: boolean | null;
+}
+
+export interface ClarificationQuestion {
+  header: string;
+  question: string;
+  options: string[];
+  allow_free_text: boolean;
+}
+
+export interface ImprovementInfo {
+  model_name: string;
+  steps: string;
+  baseline_metrics: Metrics;
+  improved_metrics: Metrics;
+  metrics_improved: boolean;
+  skipped_already_good?: boolean;
+  run_succeeded?: boolean | null;
+  run_error?: string | null;
+}
+
+export interface PendingPayload {
+  type: string;
+  questions?: ClarificationQuestion[];
+  recommendations?: ModelRec[];
+  validation?: Record<string, ValidationResult>;
+  improvement?: ImprovementInfo | null;
+  artifact_path?: string | null;
+}
+
+export interface StatusResponse {
+  job_id: string;
+  stage: Stage;
+  awaiting: AwaitingType;
+  pending: PendingPayload | null;
+  busy: boolean;
+  error: string | null;
+  next_nodes?: string[];
+  rewindable_stages?: string[];
+  task_type?: TaskType | null;
+  recommendations?: ModelRec[];
+  selected_for_validation?: string[];
+  validation?: Record<string, ValidationResult>;
+  improvement?: ImprovementInfo | null;
+  chosen_model?: string | null;
+  artifact_path?: string | null;
+  deployment_ready?: boolean;
+  clarifications?: Array<{ questions: ClarificationQuestion[]; answers: Record<string, string> }>;
+}
 
 export interface UploadResponse {
   job_id: string;
   filename: string;
   target_column: string;
-  goal: string;
   status: "uploaded";
 }
 
-export interface StartedResponse {
-  status: "started";
+export interface FeaturesResponse {
   job_id: string;
-  /** present on /validate and /improve */
-  selected_models?: string[];
-  /** present on /train and /improve */
-  model_name?: string;
-}
-
-export type JobStatus =
-  | "uploaded"
-  | "preprocessing"
-  | "preprocessing_done"
-  | "recommending"
-  | "validating"
-  | "validation_done"
-  | "training"
-  | "training_done"
-  | "improving"
-  | "improvement_done"
-  | "error";
-
-export type TaskType = "regression" | "classification" | "forecasting";
-
-export interface ValidationMetricEntry {
-  metrics: {
-    /** Regression */
-    MAE?: number; MSE?: number; R2?: number; RMSE?: number;
-    mae?: number; mse?: number; r2?: number; rmse?: number;
-    /** Classification */
-    Accuracy?: number; Precision?: number; Recall?: number; F1?: number; ROC_AUC?: number;
-    accuracy?: number; precision?: number; recall?: number; f1?: number; roc_auc?: number;
-    /** Forecasting */
-    MAPE?: number; mape?: number;
-    /** Allow any additional metric the LLM may emit */
-    [key: string]: number | undefined;
-  };
-  code_path?: string;
-  task_type?: TaskType;
-}
-
-export interface StatusResponse {
-  job_id: string;
-  status: JobStatus;
-  /** Rolling stdout/stderr, capped at last 10 000 chars */
-  logs: string;
-  error: string | null;
-  /** Available after preprocessing_done */
-  recommendations_text: string | null;
-  recommended_models: string[];
-  preprocessing_plan: Record<string, unknown> | null;
-  /** Inferred ML task type */
-  task_type: TaskType | null;
-  /** Available after validation_done */
-  validation_metrics: Record<string, ValidationMetricEntry> | null;
-  /** Available after training_done */
-  training_code_path: string | null;
-  /** Available after improvement_done */
-  improvement_steps: string | null;
-  improved_metrics: Record<string, number> | null;
-  original_metrics: Record<string, number> | null;
-  /** Number of improvement runs completed for this job (informational; no cap) */
-  regeneration_count: number;
-  /** True when the improvement agent halted early (e.g. dataset too small) */
-  improvement_halted?: boolean;
-  /** Human-readable reason for the halt, present when improvement_halted is true */
-  improvement_halt_reason?: string | null;
-  /** False when the runner did not record a successful improvement (e.g. already excellent) */
-  improvement_run_succeeded?: boolean | null;
-  /** Warning / diagnostics when improvement_run_succeeded is false */
-  improvement_run_error?: string | null;
-}
-
-export interface FeatureStat {
-  dtype?: string;
-  /** "datetime" → render a date-picker; absent → numeric or categorical */
-  field_type?: "datetime" | "categorical" | "numeric";
-  mean?: number;
-  std?: number;
-  min?: number;
-  max?: number;
-  /** For datetime fields: earliest date in training data */
-  min_date?: string;
-  /** For datetime fields: latest date in training data */
-  max_date?: string;
-  categories?: string[];
-  binary?: boolean;
-}
-
-export interface DeploymentInfo {
-  predict_url: string;
-  features_url: string;
-  health_url: string;
-  example_predict_payload: Record<string, string | number>;
-  feature_names: string[];
+  processed_features: string[];
+  raw_features: string[];
   target_column: string | null;
-  feature_stats?: Record<string, FeatureStat>;
-  start_deployment_server: string;
 }
 
-// ─── API calls ────────────────────────────────────────────────────────────────
+export interface PredictResponse {
+  job_id: string;
+  prediction: number | string;
+  target_column: string | null;
+  raw: boolean;
+}
 
-/** POST /api/upload — saves the CSV and returns a job_id. */
-export async function uploadDataset(
-  file: File,
-  targetColumn: string,
-  goal: string
-): Promise<UploadResponse> {
+// ─── Pipeline calls ─────────────────────────────────────────────────────────
+export async function uploadDataset(file: File, targetColumn: string, goal: string): Promise<UploadResponse> {
   const form = new FormData();
   form.append("file", file);
   form.append("target_column", targetColumn);
@@ -165,103 +140,37 @@ export async function uploadDataset(
   return request<UploadResponse>("/api/upload", { method: "POST", body: form });
 }
 
-/** POST /api/preprocess/{jobId} — starts preprocessing + recommendations. */
-export async function startPreprocessing(
-  jobId: string
-): Promise<StartedResponse> {
-  return request<StartedResponse>(`/api/preprocess/${jobId}`, {
-    method: "POST",
-  });
-}
+export const startPipeline = (jobId: string) =>
+  request<{ job_id: string; status: string }>(`/api/start/${jobId}`, { method: "POST" });
 
-/** POST /api/recommend/{jobId} — re-generate model recommendations excluding previously validated. */
-export async function reRecommendModels(
-  jobId: string
-): Promise<StartedResponse> {
-  return request<StartedResponse>(`/api/recommend/${jobId}`, {
-    method: "POST",
-  });
-}
+export const getStatus = (jobId: string) => request<StatusResponse>(`/api/status/${jobId}`);
 
-/** GET /api/status/{jobId} — poll for status, logs, and results. */
-export async function getStatus(jobId: string): Promise<StatusResponse> {
-  return request<StatusResponse>(`/api/status/${jobId}`);
-}
+export const submitClarification = (jobId: string, answers: Record<string, string>) =>
+  json(`/api/clarify/${jobId}`, { answers });
 
-/** POST /api/validate/{jobId} — run validation for selected models. */
-export async function validateModels(
-  jobId: string,
-  selectedModels: string[]
-): Promise<StartedResponse> {
-  return json(`/api/validate/${jobId}`, {
-    selected_models: selectedModels,
-  }) as Promise<StartedResponse>;
-}
+export const submitSelection = (jobId: string, models: string[]) =>
+  json(`/api/select/${jobId}`, { models });
 
-/** POST /api/train/{jobId} — generate + run full training code. */
-export async function trainModel(
-  jobId: string,
-  modelName: string
-): Promise<StartedResponse> {
-  return json(`/api/train/${jobId}`, {
-    model_name: modelName,
-  }) as Promise<StartedResponse>;
-}
+export const submitReview = (jobId: string, action: "train" | "improve" | "rerecommend", model?: string) =>
+  json(`/api/review/${jobId}`, { action, model });
 
-/** POST /api/improve/{jobId} — run the improvement agent. */
-export async function improveModel(
-  jobId: string,
-  modelName: string
-): Promise<StartedResponse> {
-  return json(`/api/improve/${jobId}`, {
-    model_name: modelName,
-  }) as Promise<StartedResponse>;
-}
+export const submitImprovementDecision = (jobId: string, accept: boolean) =>
+  json(`/api/improve_decision/${jobId}`, { accept });
 
-/** POST /api/confirm_improvement/{jobId} — persist improved code path and reset status to validation_done. */
-export async function confirmImprovement(
-  jobId: string
-): Promise<{ status: string; job_id: string }> {
-  return request<{ status: string; job_id: string }>(
-    `/api/confirm_improvement/${jobId}`,
-    { method: "POST" }
-  );
-}
+export const submitDeploy = (jobId: string, deploy: boolean) =>
+  json(`/api/deploy/${jobId}`, { deploy });
 
-/** POST /api/discard_improvement/{jobId} — discard improvement and reset status to validation_done. */
-export async function discardImprovement(
-  jobId: string
-): Promise<{ status: string; job_id: string }> {
-  return request<{ status: string; job_id: string }>(
-    `/api/discard_improvement/${jobId}`,
-    { method: "POST" }
-  );
-}
+export const rewindToStage = (jobId: string, stage: string) =>
+  json(`/api/rewind/${jobId}`, { stage });
 
-/** GET /api/deployment/{jobId} — get predict URL and example payload. */
-export async function getDeploymentInfo(
-  jobId: string
-): Promise<DeploymentInfo> {
-  return request<DeploymentInfo>(`/api/deployment/${jobId}`);
-}
+export const getFeatures = (jobId: string) => request<FeaturesResponse>(`/api/features/${jobId}`);
 
-/** POST /api/target/{jobId} — update the target column for a job (re-try after bad target). */
-export async function updateTargetColumn(
-  jobId: string,
-  targetColumn: string
-): Promise<{ status: string }> {
-  return json(`/api/target/${jobId}`, { target_column: targetColumn }) as Promise<{
-    status: string;
-  }>;
-}
+export const predict = (jobId: string, features: Record<string, unknown>, raw: boolean) =>
+  json<PredictResponse>(`/api/predict/${jobId}`, { features, raw });
 
-/** GET /api/health — server heartbeat. */
-export async function apiHealth(): Promise<{ status: string }> {
-  return request<{ status: string }>("/api/health");
-}
+export const apiHealth = () => request<{ status: string }>("/api/health");
 
-// ─── Google Sign-In / session (cookie `im_session` on API origin) ────────────
-
+// ─── Auth (unchanged) ──────────────────────────────────────────────────────
 export interface AuthUser {
   id: number;
   email: string | null;
@@ -272,27 +181,16 @@ export interface AuthUser {
   updated_at: string;
 }
 
-/** POST /api/auth/google — verify ID token, upsert user, set session cookie. */
 export async function signInWithGoogle(credential: string): Promise<AuthUser> {
-  return authRequest<AuthUser>("/api/auth/google", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ credential }),
-  });
+  return json<AuthUser>("/api/auth/google", { credential });
 }
 
-/** GET /api/auth/me — current user from session cookie, or null if anonymous. */
 export async function getAuthMe(): Promise<AuthUser | null> {
   const res = await fetch(`${API_BASE}/api/auth/me`, { credentials: "include" });
-  if (res.status === 401) return null;
   if (!res.ok) return null;
   return res.json() as Promise<AuthUser>;
 }
 
-/** POST /api/auth/logout — clear session server-side and remove cookie. */
 export async function logoutAuth(): Promise<void> {
-  await fetch(`${API_BASE}/api/auth/logout`, {
-    method: "POST",
-    credentials: "include",
-  });
+  await fetch(`${API_BASE}/api/auth/logout`, { method: "POST", credentials: "include" });
 }

@@ -64,11 +64,16 @@ def _verify_google_credential(token: str) -> dict:
             detail="Server is missing GOOGLE_OAUTH_CLIENT_ID — cannot verify Google tokens.",
         )
     request = google_requests.Request()
+    last_err: Exception | None = None
     for aud in ids:
         try:
-            return id_token.verify_oauth2_token(token, request, aud)
-        except ValueError:
+            # Allow up to 30 s of clock skew between this server and Google's servers.
+            return id_token.verify_oauth2_token(token, request, aud, clock_skew_in_seconds=30)
+        except ValueError as exc:
+            last_err = exc
             continue
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Token verification error: {exc}")
     raise HTTPException(
         status_code=401,
         detail="Invalid or expired Google credential.",

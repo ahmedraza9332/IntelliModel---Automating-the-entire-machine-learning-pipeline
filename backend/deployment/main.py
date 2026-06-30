@@ -317,7 +317,8 @@ def _run_preprocessing_on_raw(raw_row: Dict[str, Any]) -> pd.DataFrame:
 
         original_code = _preprocessing_code_path.read_text(encoding="utf-8")
         patched_code = _patch_preprocessing_code(
-            original_code, str(input_csv), sentinel_col=SENTINEL_COL
+            original_code, str(input_csv),
+            sentinel_col=SENTINEL_COL, sentinel_val=SENTINEL_VAL,
         )
 
         script_path = tmp_dir / "preprocess.py"
@@ -378,7 +379,10 @@ def _run_preprocessing_on_raw(raw_row: Dict[str, Any]) -> pd.DataFrame:
 
 
 def _patch_preprocessing_code(
-    original_code: str, input_csv_path: str, sentinel_col: str = "__inference_marker__"
+    original_code: str,
+    input_csv_path: str,
+    sentinel_col: str = "__inference_marker__",
+    sentinel_val: str = "__USER_INPUT_ROW__",
 ) -> str:
     """
     Minimal, safe patch for inference:
@@ -524,13 +528,21 @@ def _patch_preprocessing_code(
     to_csv_match = re.search(r"(\w+)\s*\.to_csv\(", patched)
     if to_csv_match:
         save_var = to_csv_match.group(1)
+        # Always overwrite the sentinel column with known-good string values
+        # immediately before saving.  A prior pass of the preprocessing script
+        # (e.g. label-encoding of residual object columns in a validation step)
+        # may have converted the sentinel strings to integer category codes,
+        # making the string lookup in main.py return zero rows.
+        # Since the user row is always the LAST row (appended at inference time
+        # and never removed by drop_duplicates because the sentinel is excluded
+        # from the subset check), positional reassignment is reliable.
         SENTINEL_REATTACH = (
-            f"\n# --- IntelliModel inference: ensure sentinel before saving ---\n"
-            f"if _inference_sentinel_vals is not None and {sentinel_col!r} not in {save_var}.columns:\n"
+            f"\n# --- IntelliModel inference: restore sentinel before saving ---\n"
+            f"if _inference_sentinel_vals is not None:\n"
             f"    try:\n"
-            f"        _sentinel_list = list(_inference_sentinel_vals)\n"
-            f"        _sentinel_list += [''] * max(0, len({save_var}) - len(_sentinel_list))\n"
-            f"        {save_var}[{sentinel_col!r}] = _sentinel_list[:len({save_var})]\n"
+            f"        {save_var}[{sentinel_col!r}] = ''\n"
+            f"        if len({save_var}) > 0:\n"
+            f"            {save_var}.iloc[-1, {save_var}.columns.get_loc({sentinel_col!r})] = {sentinel_val!r}\n"
             f"    except Exception:\n"
             f"        pass\n"
             f"# -------------------------------------------------------------\n"

@@ -41,6 +41,16 @@ backend/runs/
 # Workspace session memory (paths, targets, last job state)
 backend/master_memory.json
 
+# SQLite databases (auth + training catalog) — never commit real user data
+*.db
+*.sqlite
+*.sqlite3
+backend/data/
+
+# Trained model artifacts
+*.pkl
+*.joblib
+
 # Agent memory files written during a run
 backend/Pre Processing Agent/workflow_memory.json
 backend/Pre Processing Agent/steps to run.txt
