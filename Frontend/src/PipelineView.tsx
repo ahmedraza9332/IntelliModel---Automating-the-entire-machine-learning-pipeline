@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Loader2, Sparkles, Cpu, BarChart2, Zap, TrendingUp, Rocket,
   CheckCircle2, AlertCircle, ArrowLeft, ArrowRight, ChevronDown, Info,
+  ClipboardList, Upload, Download, Copy,
 } from "lucide-react";
 import { toast } from "sonner";
 import Navbar from "@/components/landing/Navbar";
@@ -9,6 +10,7 @@ import UploadStep from "@/steps/UploadStep";
 import * as api from "@/api/client";
 import type {
   StatusResponse, ModelRec, ValidationResult, ClarificationQuestion, Metrics, TaskType,
+  PreprocessStep, SanityCheckResult, SanityIssue,
 } from "@/api/client";
 
 const POLL_MS = 1500;
@@ -55,17 +57,19 @@ function bestModel(validation: Record<string, ValidationResult>): string | null 
   return best ?? Object.keys(validation)[0] ?? null;
 }
 
-const STEPS = ["Upload", "Clarify", "Preprocess", "Models", "Validate", "Improve", "Train", "Deploy"];
+const STEPS = ["Upload", "Clarify", "Plan", "Preprocess", "Models", "Validate", "Check", "Improve", "Train", "Deploy"];
 function stepIndex(s: StatusResponse | null): number {
   if (!s) return 0;
   if (s.awaiting === "clarify") return 1;
-  if (s.awaiting === "model_selection") return 3;
-  if (s.awaiting === "validation_review") return 4;
-  if (s.awaiting === "improvement_confirm") return 5;
-  if (s.awaiting === "deploy") return 6;
+  if (s.awaiting === "plan_review") return 2;
+  if (s.awaiting === "model_selection") return 4;
+  if (s.awaiting === "validation_review") return 5;
+  if (s.awaiting === "sanity_review") return 6;
+  if (s.awaiting === "improvement_confirm") return 7;
+  if (s.awaiting === "deploy") return 8;
   const byStage: Record<string, number> = {
-    starting: 0, profiled: 1, clarified: 2, preprocessed: 2, recommended: 3,
-    validated: 4, improved: 5, trained: 6, deployed: 7,
+    starting: 0, profiled: 1, clarified: 2, planned: 2, preprocessed: 3, recommended: 4,
+    validated: 5, sanity_checked: 6, improved: 7, trained: 8, deployed: 9,
   };
   return byStage[s.stage] ?? 0;
 }
@@ -73,8 +77,10 @@ function stepIndex(s: StatusResponse | null): number {
 // Previous decision point for the sequential Back button.
 function backTarget(s: StatusResponse | null): string | null {
   if (!s) return null;
-  if (s.awaiting === "model_selection") return "clarify";
+  if (s.awaiting === "plan_review") return "clarify";
+  if (s.awaiting === "model_selection") return "planned";
   if (s.awaiting === "validation_review") return "model_selection";
+  if (s.awaiting === "sanity_review") return null;  // no back from sanity — not yet at review
   if (s.awaiting === "improvement_confirm") return "review";
   if (s.awaiting === "deploy") return "review";
   if (!s.awaiting && s.stage === "deployed") return "review";
@@ -257,9 +263,27 @@ export default function PipelineView() {
           onSubmit={(answers) => act(() => api.submitClarification(jobId, answers), "Answers submitted")} />
       )}
 
+      {awaiting === "plan_review" && (
+        <PlanReviewPanel
+          steps={s?.pending?.plan?.preprocessing_steps ?? []}
+          busy={busy}
+          onApprove={() => act(() => api.submitPlanReview(jobId, true), "Plan approved")}
+          onFeedback={(fb) => act(() => api.submitPlanReview(jobId, false, fb), "Feedback submitted — regenerating plan…")}
+        />
+      )}
+
       {awaiting === "model_selection" && (
         <SelectPanel recs={s?.pending?.recommendations ?? s?.recommendations ?? []} busy={busy}
           onSubmit={(models) => act(() => api.submitSelection(jobId, models))} />
+      )}
+
+      {awaiting === "sanity_review" && s?.pending?.sanity && (
+        <SanityReviewPanel
+          sanity={s.pending.sanity}
+          busy={busy}
+          onContinue={() => act(() => api.submitSanityReview(jobId, false), "Continuing with current results…")}
+          onFix={() => act(() => api.submitSanityReview(jobId, true), "Fixing issues — regenerating preprocessing plan…")}
+        />
       )}
 
       {awaiting === "validation_review" && s?.validation && (
@@ -293,9 +317,11 @@ const STAGE_BLURB: Record<string, string> = {
   starting: "Spinning up the pipeline…",
   profiled: "Analysing your dataset…",
   clarified: "Designing the preprocessing plan…",
+  planned: "Executing the approved preprocessing steps…",
   preprocessed: "Recommending the best models…",
   recommended: "Validating the selected models…",
-  validated: "Working on the next step…",
+  validated: "Running quality checks on validation metrics…",
+  sanity_checked: "Quality check complete — awaiting your decision…",
   improved: "Preparing training…",
   trained: "Finalising the model…",
 };
@@ -346,6 +372,112 @@ function ClarifyPanel({ questions, busy, onSubmit }: {
         ))}
       </div>
       <PrimaryBtn className="w-full" onClick={() => onSubmit(answers)} disabled={busy} busy={busy} icon={<ArrowRight size={18} />}>Continue</PrimaryBtn>
+    </Panel>
+  );
+}
+
+// ─── preprocessing plan review ────────────────────────────────────────────────
+function PlanReviewPanel({ steps, busy, onApprove, onFeedback }: {
+  steps: PreprocessStep[];
+  busy: boolean;
+  onApprove: () => void;
+  onFeedback: (feedback: string) => void;
+}) {
+  const [showFeedback, setShowFeedback] = useState(false);
+  const [feedback, setFeedback] = useState("");
+
+  const handleFeedbackSubmit = () => {
+    if (!feedback.trim()) return;
+    onFeedback(feedback.trim());
+    setFeedback("");
+    setShowFeedback(false);
+  };
+
+  return (
+    <Panel chip="Step · Preprocessing Plan" title="Review the" accent="data plan"
+      subtitle="The AI has designed these steps to clean and prepare your dataset. Approve to proceed, or tell us what to change.">
+
+      {steps.length === 0 ? (
+        <div className="flex items-center gap-2 text-slate-400 py-4">
+          <Loader2 size={16} className="animate-spin" /> Loading plan…
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {steps.map((s, i) => (
+            <div key={s.step} className="rounded-2xl border border-slate-200 bg-white p-4 flex gap-4">
+              <div className="shrink-0 w-8 h-8 rounded-full bg-pulse-100 flex items-center justify-center text-xs font-bold text-pulse-600">
+                {i + 1}
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="text-[14px] font-semibold text-slate-800">{s.action}</p>
+                {s.columns.length > 0 && s.columns[0] !== "all" && (
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {s.columns.map((col) => (
+                      <span key={col} className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[11px] font-medium border border-slate-200">
+                        {col}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {s.columns[0] === "all" && (
+                  <span className="text-[11px] text-slate-400 mt-1 block">Applies to all columns</span>
+                )}
+                <p className="mt-1.5 text-[13px] text-slate-500 leading-relaxed">{s.reason}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Feedback input */}
+      {showFeedback && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 space-y-3">
+          <p className="text-[13px] font-medium text-amber-800">
+            Describe what to change (e.g. "don't drop the customer_id column" or "use label encoding instead of one-hot"):
+          </p>
+          <textarea
+            className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-[14px] text-slate-800 placeholder:text-slate-400 resize-none focus:outline-none focus:ring-2 focus:ring-pulse-400"
+            rows={3}
+            placeholder="Type your feedback here…"
+            value={feedback}
+            onChange={(e) => setFeedback(e.target.value)}
+            disabled={busy}
+          />
+          <div className="flex gap-2">
+            <PrimaryBtn
+              className="flex-1"
+              onClick={handleFeedbackSubmit}
+              disabled={busy || !feedback.trim()}
+              busy={busy}
+              icon={<ArrowRight size={16} />}
+            >
+              Regenerate plan
+            </PrimaryBtn>
+            <GhostBtn onClick={() => setShowFeedback(false)} disabled={busy}>Cancel</GhostBtn>
+          </div>
+        </div>
+      )}
+
+      {!showFeedback && (
+        <div className="flex flex-wrap gap-2.5">
+          <PrimaryBtn
+            className="flex-1 min-w-[180px]"
+            onClick={onApprove}
+            disabled={busy || steps.length === 0}
+            busy={busy}
+            icon={<CheckCircle2 size={18} />}
+          >
+            Approve &amp; preprocess
+          </PrimaryBtn>
+          <GhostBtn
+            onClick={() => setShowFeedback(true)}
+            disabled={busy}
+            icon={<ClipboardList size={15} />}
+          >
+            Request changes
+          </GhostBtn>
+        </div>
+      )}
     </Panel>
   );
 }
@@ -502,6 +634,14 @@ function DeploymentPanel({ jobId, chosen }: { jobId: string; chosen: string | nu
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  // Batch predict state
+  const [batchFile, setBatchFile] = useState<File | null>(null);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchErr, setBatchErr] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const endpointUrl = `${api.API_BASE}/api/predict/${jobId}`;
+
   useEffect(() => {
     api.getFeatures(jobId).then((f) => { setFeats(f.raw_features); setTarget(f.target_column); }).catch((e) => setErr(String(e)));
   }, [jobId]);
@@ -513,28 +653,212 @@ function DeploymentPanel({ jobId, chosen }: { jobId: string; chosen: string | nu
     finally { setLoading(false); }
   };
 
+  const onBatchPredict = async () => {
+    if (!batchFile) return;
+    setBatchLoading(true); setBatchErr(null);
+    try {
+      const blob = await api.predictBatch(jobId, batchFile);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${batchFile.name.replace(/\.csv$/i, "")}_predictions.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Predictions downloaded!");
+    } catch (e) {
+      setBatchErr(e instanceof Error ? e.message : "Batch prediction failed");
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const copyEndpoint = () => {
+    navigator.clipboard.writeText(endpointUrl).then(() => toast.success("Endpoint URL copied"));
+  };
+
   return (
-    <Panel chip="Deployed" title="Try a live" accent="prediction"
-      subtitle={`Model: ${chosen ?? "trained model"}. Enter raw feature values — IntelliModel preprocesses them automatically before predicting.`}>
-      {err && <div className="px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm">{err}</div>}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-        {feats.map((f) => (
-          <div key={f}>
-            <label className="block text-xs font-semibold text-slate-500 mb-1.5">{f}</label>
-            <input className="pipeline-input" value={values[f] ?? ""} onChange={(e) => setValues((p) => ({ ...p, [f]: e.target.value }))} placeholder={`Enter ${f}`} />
-          </div>
-        ))}
-      </div>
-      <PrimaryBtn className="w-full" onClick={onPredict} disabled={loading || feats.length === 0} busy={loading} icon={<Rocket size={18} />}>Predict</PrimaryBtn>
-      {result != null && (
-        <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-white px-5 py-4">
-          <p className="text-[11px] font-semibold text-emerald-500 uppercase tracking-wider">Predicted {target ?? "value"}</p>
-          <p className="text-3xl font-bold text-emerald-700 mt-1.5">{typeof result === "number" ? result.toLocaleString(undefined, { maximumFractionDigits: 2 }) : result}</p>
+    <Panel chip="Deployed" title="Your model is" accent="live"
+      subtitle={`Model: ${chosen ?? "trained model"}. Use the live form, upload a CSV for batch predictions, or call the API directly.`}>
+
+      {/* Endpoint URL */}
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400 mb-2">Prediction Endpoint</p>
+        <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5">
+          <span className="text-xs font-bold text-orange-500 shrink-0">POST</span>
+          <code className="flex-1 text-[12px] text-slate-700 font-mono truncate">{endpointUrl}</code>
+          <button onClick={copyEndpoint} className="shrink-0 text-slate-400 hover:text-pulse-600 transition-colors">
+            <Copy size={14} />
+          </button>
         </div>
-      )}
+        <p className="mt-1.5 text-[11px] text-slate-400">
+          Body: <code className="font-mono bg-slate-100 px-1 rounded">{"{ \"features\": {...}, \"raw\": true }"}</code>
+        </p>
+      </div>
+
+      {/* Live single prediction */}
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400 mb-3">Live Prediction</p>
+        {err && <div className="px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm mb-3">{err}</div>}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {feats.map((f) => (
+            <div key={f}>
+              <label className="block text-xs font-semibold text-slate-500 mb-1.5">{f}</label>
+              <input className="pipeline-input" value={values[f] ?? ""} onChange={(e) => setValues((p) => ({ ...p, [f]: e.target.value }))} placeholder={`Enter ${f}`} />
+            </div>
+          ))}
+        </div>
+        <div className="mt-4">
+          <PrimaryBtn className="w-full" onClick={onPredict} disabled={loading || feats.length === 0} busy={loading} icon={<Rocket size={18} />}>Predict</PrimaryBtn>
+        </div>
+        {result != null && (
+          <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-white px-5 py-4 mt-4">
+            <p className="text-[11px] font-semibold text-emerald-500 uppercase tracking-wider">Predicted {target ?? "value"}</p>
+            <p className="text-3xl font-bold text-emerald-700 mt-1.5">{typeof result === "number" ? result.toLocaleString(undefined, { maximumFractionDigits: 2 }) : result}</p>
+          </div>
+        )}
+      </div>
+
+      {/* Batch CSV prediction */}
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400 mb-3">Batch Predictions (CSV)</p>
+        <p className="text-[13px] text-slate-500 mb-3">
+          Upload a CSV with the same columns as your training data (without the target column). IntelliModel will add a <code className="font-mono bg-slate-100 px-1 rounded text-[12px]">prediction</code> column and return the file.
+        </p>
+        {batchErr && <div className="px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm mb-3">{batchErr}</div>}
+        <div
+          className="rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/50 p-6 text-center cursor-pointer hover:border-pulse-300 hover:bg-pulse-50/30 transition-colors"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <Upload size={20} className="mx-auto text-slate-400 mb-2" />
+          {batchFile ? (
+            <p className="text-sm font-medium text-slate-700">{batchFile.name}</p>
+          ) : (
+            <p className="text-sm text-slate-400">Click to select a CSV file</p>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv"
+            className="hidden"
+            onChange={(e) => setBatchFile(e.target.files?.[0] ?? null)}
+          />
+        </div>
+        <div className="mt-3">
+          <PrimaryBtn
+            className="w-full"
+            onClick={onBatchPredict}
+            disabled={batchLoading || !batchFile}
+            busy={batchLoading}
+            icon={<Download size={18} />}
+          >
+            Run batch &amp; download
+          </PrimaryBtn>
+        </div>
+      </div>
     </Panel>
   );
 }
+
+// ─── sanity review ───────────────────────────────────────────────────────────
+const SEV_STYLE: Record<string, string> = {
+  high:   "bg-red-50 border-red-200 text-red-800",
+  medium: "bg-amber-50 border-amber-200 text-amber-800",
+  low:    "bg-yellow-50 border-yellow-200 text-yellow-700",
+};
+const SEV_DOT: Record<string, string> = {
+  high: "bg-red-500", medium: "bg-amber-500", low: "bg-yellow-400",
+};
+
+function SanityIssueCard({ issue }: { issue: SanityIssue }) {
+  const [open, setOpen] = useState(false);
+  const style = SEV_STYLE[issue.severity] ?? SEV_STYLE.medium;
+  return (
+    <div className={`rounded-xl border p-4 ${style}`}>
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="w-full flex items-start gap-3 text-left"
+      >
+        <span className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${SEV_DOT[issue.severity]}`} />
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] font-bold uppercase tracking-wider opacity-60">
+              {issue.severity}
+            </span>
+            <span className="text-[13px] font-semibold">
+              {issue.category.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}
+            </span>
+          </div>
+          <p className="mt-1 text-[13px] leading-relaxed">{issue.description}</p>
+        </div>
+        <ChevronDown size={14} className={`shrink-0 mt-1 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+
+      {open && (
+        <div className="mt-3 ml-5 space-y-2 text-[12px]">
+          <div>
+            <span className="font-semibold uppercase tracking-wide opacity-60">Evidence</span>
+            <p className="mt-0.5 leading-relaxed">{issue.evidence}</p>
+          </div>
+          <div>
+            <span className="font-semibold uppercase tracking-wide opacity-60">Suggested fix</span>
+            <p className="mt-0.5 leading-relaxed">{issue.suggested_fix}</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SanityReviewPanel({ sanity, busy, onContinue, onFix }: {
+  sanity: SanityCheckResult;
+  busy: boolean;
+  onContinue: () => void;
+  onFix: () => void;
+}) {
+  const overallStyle = SEV_STYLE[sanity.overall_severity] ?? SEV_STYLE.medium;
+
+  return (
+    <Panel
+      chip="Step · Quality Check"
+      title="Potential issues"
+      accent="detected"
+      subtitle="IntelliModel reviewed the validation metrics and code. See what was found before proceeding."
+    >
+      {/* Summary banner */}
+      <div className={`rounded-xl border px-4 py-3 text-[13px] leading-relaxed ${overallStyle}`}>
+        <AlertCircle size={14} className="inline mr-2 mb-0.5 shrink-0" />
+        {sanity.summary}
+      </div>
+
+      {/* Issue cards */}
+      <div className="space-y-2.5">
+        {sanity.issues.map((issue, i) => (
+          <SanityIssueCard key={i} issue={issue} />
+        ))}
+      </div>
+
+      {/* Actions */}
+      <div className="flex flex-col sm:flex-row gap-3 pt-2">
+        <PrimaryBtn
+          onClick={onFix}
+          disabled={busy}
+          busy={busy}
+          icon={<Zap size={17} />}
+          className="flex-1"
+        >
+          Fix Issues &amp; Retrain
+        </PrimaryBtn>
+        <GhostBtn onClick={onContinue} disabled={busy} icon={<ArrowRight size={15} />}>
+          Continue anyway
+        </GhostBtn>
+      </div>
+      <p className="text-[11px] text-slate-400 text-center">
+        "Fix Issues" regenerates the preprocessing plan with targeted corrections, then re-runs validation.
+      </p>
+    </Panel>
+  );
+}
+
 
 // ─── shell ────────────────────────────────────────────────────────────────
 function Shell({ children }: { children: React.ReactNode }) {

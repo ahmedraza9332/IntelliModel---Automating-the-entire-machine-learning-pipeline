@@ -324,12 +324,23 @@ def _run_preprocessing_on_raw(raw_row: Dict[str, Any]) -> pd.DataFrame:
         script_path = tmp_dir / "preprocess.py"
         script_path.write_text(patched_code, encoding="utf-8")
 
+        # Scrub secrets from the env — the preprocessing script is LLM-generated.
+        _sub_env = {
+            k: v for k, v in os.environ.items()
+            if not any(m in k.upper() for m in (
+                "KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL",
+                "ANTHROPIC", "OPENAI", "GOOGLE_OAUTH", "AWS_", "AZURE",
+                "SQLITE_PATH", "MASTER_MEMORY", "SESSION", "COOKIE",
+            ))
+        }
         result = subprocess.run(
             [sys.executable, str(script_path)],
             capture_output=True,
             text=True,
             timeout=120,
             cwd=str(tmp_dir),
+            stdin=subprocess.DEVNULL,
+            env=_sub_env,
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -563,11 +574,24 @@ app = FastAPI(
     ),
 )
 
-# Allow the Vite dev server (and any localhost origin) to call /predict from the browser
+# Restrict CORS to explicit origins. A wildcard ("*") lets any website on the
+# internet call this prediction API from a victim's browser. Override with
+# DEPLOYMENT_CORS_ORIGINS (comma-separated); defaults to local dev origins.
+_deploy_origins_env = os.getenv("DEPLOYMENT_CORS_ORIGINS", "").strip()
+_deploy_allow_origins = (
+    [o.strip() for o in _deploy_origins_env.split(",") if o.strip()]
+    if _deploy_origins_env
+    else [
+        "http://localhost:5173",
+        "http://localhost:8080",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:8080",
+    ]
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=_deploy_allow_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 

@@ -61,11 +61,36 @@ def init_db(conn: sqlite3.Connection) -> None:
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS user_jobs (
+            job_id        TEXT PRIMARY KEY,
+            user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            dataset_name  TEXT,
+            target_column TEXT,
+            goal          TEXT,
+            task_type     TEXT,
+            stage         TEXT NOT NULL DEFAULT 'uploaded',
+            model_name    TEXT,
+            metrics_json  TEXT,
+            artifact_path TEXT,
+            created_at    TEXT NOT NULL,
+            trained_at    TEXT,
+            update_count  INTEGER NOT NULL DEFAULT 0,
+            last_retrained_at TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
-        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id    ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_user_jobs_user_id   ON user_jobs(user_id);
         """
     )
     conn.commit()
+    # Migration: add columns for databases created before this schema version.
+    for col_def in ("update_count INTEGER NOT NULL DEFAULT 0", "last_retrained_at TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE user_jobs ADD COLUMN {col_def}")
+            conn.commit()
+        except Exception:
+            pass  # column already exists — ignore
 
 
 @dataclass
@@ -216,3 +241,169 @@ def get_user_for_session_token(
     if not row:
         return None
     return _row_to_user(row)
+
+
+# ---------------------------------------------------------------------------
+# User job history
+# ---------------------------------------------------------------------------
+
+@dataclass
+class UserJobRecord:
+    job_id: str
+    user_id: int
+    dataset_name: Optional[str]
+    target_column: Optional[str]
+    goal: Optional[str]
+    task_type: Optional[str]
+    stage: str
+    model_name: Optional[str]
+    metrics_json: Optional[str]   # JSON string — caller parses
+    artifact_path: Optional[str]
+    created_at: str
+    trained_at: Optional[str]
+    update_count: int = 0
+    last_retrained_at: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        import json as _json
+        return {
+            "job_id": self.job_id,
+            "dataset_name": self.dataset_name,
+            "target_column": self.target_column,
+            "goal": self.goal,
+            "task_type": self.task_type,
+            "stage": self.stage,
+            "model_name": self.model_name,
+            "metrics": _json.loads(self.metrics_json) if self.metrics_json else None,
+            "artifact_path": self.artifact_path,
+            "created_at": self.created_at,
+            "trained_at": self.trained_at,
+            "update_count": self.update_count,
+            "last_retrained_at": self.last_retrained_at,
+        }
+
+
+def _row_to_job(row: sqlite3.Row) -> UserJobRecord:
+    keys = row.keys()
+    return UserJobRecord(
+        job_id=row["job_id"],
+        user_id=int(row["user_id"]),
+        dataset_name=row["dataset_name"],
+        target_column=row["target_column"],
+        goal=row["goal"],
+        task_type=row["task_type"],
+        stage=row["stage"],
+        model_name=row["model_name"],
+        metrics_json=row["metrics_json"],
+        artifact_path=row["artifact_path"],
+        created_at=row["created_at"],
+        trained_at=row["trained_at"],
+        update_count=int(row["update_count"]) if "update_count" in keys and row["update_count"] is not None else 0,
+        last_retrained_at=row["last_retrained_at"] if "last_retrained_at" in keys else None,
+    )
+
+
+def upsert_user_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    user_id: int,
+    dataset_name: Optional[str] = None,
+    target_column: Optional[str] = None,
+    goal: Optional[str] = None,
+    task_type: Optional[str] = None,
+    stage: str = "uploaded",
+    model_name: Optional[str] = None,
+    metrics_json: Optional[str] = None,
+    artifact_path: Optional[str] = None,
+    trained_at: Optional[str] = None,
+) -> None:
+    """Insert or update a job record. Only non-None kwargs overwrite existing values."""
+    now = _iso(_utc_now())
+    existing = conn.execute(
+        "SELECT * FROM user_jobs WHERE job_id = ?", (job_id,)
+    ).fetchone()
+
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO user_jobs
+              (job_id, user_id, dataset_name, target_column, goal, task_type,
+               stage, model_name, metrics_json, artifact_path, created_at, trained_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id, user_id, dataset_name, target_column, goal, task_type,
+                stage, model_name, metrics_json, artifact_path, now, trained_at,
+            ),
+        )
+    else:
+        # Merge: keep existing values for fields that are not being updated.
+        conn.execute(
+            """
+            UPDATE user_jobs SET
+                dataset_name  = COALESCE(?, dataset_name),
+                target_column = COALESCE(?, target_column),
+                goal          = COALESCE(?, goal),
+                task_type     = COALESCE(?, task_type),
+                stage         = ?,
+                model_name    = COALESCE(?, model_name),
+                metrics_json  = COALESCE(?, metrics_json),
+                artifact_path = COALESCE(?, artifact_path),
+                trained_at    = COALESCE(?, trained_at)
+            WHERE job_id = ?
+            """,
+            (
+                dataset_name, target_column, goal, task_type,
+                stage,
+                model_name, metrics_json, artifact_path, trained_at,
+                job_id,
+            ),
+        )
+    conn.commit()
+
+
+def record_retrain(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    metrics_json: Optional[str] = None,
+    artifact_path: Optional[str] = None,
+) -> None:
+    """Increment update_count and set last_retrained_at after a successful retrain."""
+    now = _iso(_utc_now())
+    conn.execute(
+        """
+        UPDATE user_jobs SET
+            update_count      = update_count + 1,
+            last_retrained_at = ?,
+            metrics_json      = COALESCE(?, metrics_json),
+            artifact_path     = COALESCE(?, artifact_path)
+        WHERE job_id = ?
+        """,
+        (now, metrics_json, artifact_path, job_id),
+    )
+    conn.commit()
+
+
+def get_user_jobs(
+    conn: sqlite3.Connection, user_id: int
+) -> list[UserJobRecord]:
+    """Return all jobs for a user, newest first."""
+    cur = conn.execute(
+        "SELECT * FROM user_jobs WHERE user_id = ? ORDER BY created_at DESC",
+        (user_id,),
+    )
+    return [_row_to_job(r) for r in cur.fetchall()]
+
+
+def get_user_job(
+    conn: sqlite3.Connection, job_id: str, user_id: int
+) -> Optional[UserJobRecord]:
+    """Return a single job owned by the user, or None."""
+    cur = conn.execute(
+        "SELECT * FROM user_jobs WHERE job_id = ? AND user_id = ?",
+        (job_id, user_id),
+    )
+    row = cur.fetchone()
+    return _row_to_job(row) if row else None

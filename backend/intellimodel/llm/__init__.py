@@ -23,6 +23,7 @@ from .improve import (
     compare_metrics,
     get_improvement_steps,
 )
+from .sanity import diagnose_validation_quality
 
 __all__ = [
     "recommend_models",
@@ -39,4 +40,5 @@ __all__ = [
     "check_feasibility",
     "compare_metrics",
     "get_improvement_steps",
+    "diagnose_validation_quality",
 ]

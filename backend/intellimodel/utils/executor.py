@@ -18,6 +18,7 @@ Design improvements over the legacy versions:
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -30,6 +31,34 @@ from .code import clean_generated_code
 FixFn = Callable[[str, str], str]
 
 DEFAULT_TIMEOUT_SECONDS = 600
+
+# Substrings that mark an env var as a secret. LLM-generated code is untrusted,
+# so we never expose these to the subprocess — a prompt-injected script must not
+# be able to read the Anthropic key, Google OAuth client id, DB paths, etc. and
+# exfiltrate them. Matching is case-insensitive substring on the var NAME.
+_SECRET_ENV_MARKERS = (
+    "KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL",
+    "ANTHROPIC", "OPENAI", "GOOGLE_OAUTH", "AWS_", "AZURE", "SQLITE_PATH",
+    "MASTER_MEMORY", "SESSION", "COOKIE",
+)
+
+
+def safe_subprocess_env(overrides: Optional[dict] = None) -> dict:
+    """Return an environment for running untrusted generated code.
+
+    Starts from the current process environment (so Python, PATH, and OS
+    essentials still work) but strips any variable whose name looks like a
+    secret. Callers may pass ``overrides`` to add back specific vars a script
+    legitimately needs.
+    """
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not any(marker in k.upper() for marker in _SECRET_ENV_MARKERS)
+    }
+    if overrides:
+        env.update(overrides)
+    return env
 
 
 @dataclass
@@ -67,6 +96,9 @@ def _run_once(
     path.write_text(code, encoding="utf-8")
     if on_log:
         on_log(f"[exec] running {path.name}\n")
+    # Untrusted generated code: never inherit the raw parent environment (which
+    # holds API keys). Use a secret-scrubbed copy unless the caller supplied one.
+    run_env = env if env is not None else safe_subprocess_env()
     try:
         return subprocess.run(
             [sys.executable, str(path)],
@@ -75,7 +107,7 @@ def _run_once(
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=env,
+            env=run_env,
         )
     except subprocess.TimeoutExpired as exc:
         return exc

@@ -160,9 +160,11 @@ class Predictor:
             )
             script = tmp_dir / "preprocess.py"
             script.write_text(patched, encoding="utf-8")
+            from .utils.executor import safe_subprocess_env
             result = subprocess.run(
                 [sys.executable, str(script)],
                 capture_output=True, text=True, timeout=120, cwd=str(tmp_dir),
+                stdin=subprocess.DEVNULL, env=safe_subprocess_env(),
             )
             if result.returncode != 0:
                 raise RuntimeError(f"Preprocessing failed:\n{result.stderr[-2000:]}")

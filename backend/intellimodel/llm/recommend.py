@@ -22,7 +22,7 @@ _SYSTEM = (
     "the task is regression, classification, or forecasting, then recommend "
     "scikit-learn-compatible models appropriate for that task. Prefer simple, "
     "well-supported model names (e.g. 'Random Forest Regressor'). Your reasons "
-    "are read by NON-TECHNICAL users."
+    "are read by NON-TECHNICAL users who want clear, specific explanations."
 )
 
 _HUMAN = (
@@ -30,12 +30,21 @@ _HUMAN = (
     "Dataset context:\n{context}\n\n"
     "Dataset report (JSON):\n{report}\n\n"
     "{exclusions}"
-    "Recommend exactly {n} models suitable for this dataset. For each model, write "
-    "the 'reason' in PLAIN, NON-TECHNICAL language (2-3 short sentences) that a "
-    "layperson can understand: what kind of model it is in everyday terms, and why "
-    "it is a good fit for THIS data and goal (e.g. handles many columns, robust to "
-    "outliers, captures non-linear patterns). Avoid jargon; if a term is "
-    "unavoidable, explain it in a few words. Optionally include starting hyperparameters."
+    "Recommend exactly {n} models suitable for this dataset.\n\n"
+    "For each model, write the 'reason' field as a DETAILED, PLAIN-ENGLISH explanation "
+    "of 5-7 sentences aimed at a non-technical user. Cover ALL of the following:\n"
+    "1. What this model IS — use a real-world analogy (e.g. 'like asking hundreds of "
+    "experts and taking their majority vote').\n"
+    "2. Why it fits THIS specific dataset — reference actual properties from the report "
+    "(row count, column count, missing values, class balance, feature types).\n"
+    "3. What advantages it offers for this goal — e.g. handles outliers, works with "
+    "mixed feature types, good with limited data.\n"
+    "4. One honest trade-off or limitation.\n"
+    "5. What result to expect — e.g. strong performance expected because data is clean, "
+    "or moderate because few rows are available.\n"
+    "Never use jargon without immediately defining it. Never repeat generic phrases "
+    "that apply to every model — be specific to THIS dataset and goal.\n\n"
+    "Optionally include starting hyperparameters."
 )
 
 

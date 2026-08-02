@@ -305,6 +305,15 @@ const Navbar = () => {
           >
             Contact
           </Link>
+          {user && (
+            <Link
+              to="/history"
+              className="nav-link dark:text-gray-300 dark:hover:text-pulse-400 dark:after:bg-pulse-400"
+              onClick={closeMenu}
+            >
+              History
+            </Link>
+          )}
           {renderAuth("desktop")}
           <Link
             to="/try-now"
@@ -380,6 +389,15 @@ const Navbar = () => {
           >
             Contact
           </Link>
+          {user && (
+            <Link
+              to="/history"
+              className="text-xl font-medium py-3 px-6 w-full text-center rounded-lg hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-white/5"
+              onClick={closeMenu}
+            >
+              History
+            </Link>
+          )}
           {renderAuth("mobile")}
           <Link
             to="/try-now"

@@ -2,12 +2,13 @@
 LangGraph node functions for the IntelliModel pipeline.
 
 Two kinds of nodes:
-  * **compute nodes** (profile, clarify_ask, preprocess, recommend, validate,
-    improve, train, register) — do the heavy work; return field updates.
-  * **gate nodes** (gate_clarify, gate_select, gate_review, gate_confirm,
-    gate_deploy) — the human-in-the-loop decision points. Each calls
-    ``interrupt()`` ONLY when the relevant decision is not already present in
-    state, so the same graph runs interactively (UI/agent answers) or
+  * **compute nodes** (profile, clarify_ask, node_plan, node_execute_preprocess,
+    recommend, validate, improve, train, register) — do the heavy work; return
+    field updates.
+  * **gate nodes** (gate_clarify, gate_plan_review, gate_select, gate_review,
+    gate_confirm, gate_deploy) — the human-in-the-loop decision points. Each
+    calls ``interrupt()`` ONLY when the relevant decision is not already present
+    in state, so the same graph runs interactively (UI/agent answers) or
     programmatically (decisions pre-seeded — used by tests/automation).
 
 Keeping interrupts in tiny gate nodes (not inside compute nodes) means resuming
@@ -26,6 +27,7 @@ from .llm import (
     check_feasibility,
     compare_metrics,
     convert_to_full_training_code,
+    diagnose_validation_quality,
     generate_clarifying_questions,
     generate_improved_code,
     generate_preprocessing_code,
@@ -43,6 +45,7 @@ from .schemas import (
     ImprovementResult,
     IntelliModelState,
     ModelMetrics,
+    SanityCheckResult,
     Stage,
     TaskType,
     ValidationResult,
@@ -106,11 +109,25 @@ def node_clarify_ask(state: IntelliModelState) -> dict:
     return {"clarifications": state.clarifications + [ClarificationRound(questions=questions, answers={})]}
 
 
-def node_preprocess(state: IntelliModelState) -> dict:
-    workdir = job_dir(state.job_id) / "preprocessing"
-    plan = state.plan or generate_preprocessing_plan(
-        state.profile, state.target_column, state.task_type or TaskType.regression
+def node_plan(state: IntelliModelState) -> dict:
+    """Generate the preprocessing plan (no code execution — shows plan to user for review)."""
+    plan = generate_preprocessing_plan(
+        state.profile, state.target_column, state.task_type or TaskType.regression,
+        feedback=state.plan_feedback or None,
     )
+    return {
+        "plan": plan,
+        "plan_approved": False,
+        "stage": Stage.planned,
+    }
+
+
+def node_execute_preprocess(state: IntelliModelState) -> dict:
+    """Execute the approved preprocessing plan (generates + runs code)."""
+    workdir = job_dir(state.job_id) / "preprocessing"
+    plan = state.plan
+    if not plan:
+        return {"stage": Stage.error, "error": "No preprocessing plan found — cannot execute."}
     code = generate_preprocessing_code(plan, state.dataset_path)
     fixer = make_llm_fixer(
         create_chat_llm(),
@@ -127,7 +144,6 @@ def node_preprocess(state: IntelliModelState) -> dict:
     if not processed.exists():
         return {"stage": Stage.error, "error": "Preprocessing ran but processed_output.csv was not produced."}
     return {
-        "plan": plan,
         "preprocessing_code_path": str(result.code_path),
         "processed_csv_path": str(processed.resolve()),
         "stage": Stage.preprocessed,
@@ -205,6 +221,7 @@ def node_improve(state: IntelliModelState) -> dict:
     steps = get_improvement_steps(
         model_name, vr.metrics, base_code, state.profile,
         state.enriched_context or state.goal, tt,
+        warnings=feas.get("warnings") or [],
     )
     improved_code = generate_improved_code(base_code, steps, tt)
     fixer = make_llm_fixer(
@@ -270,6 +287,92 @@ def node_train(state: IntelliModelState) -> dict:
     return {"chosen_model": model_name, "artifact_path": str(pkl_path.resolve()), "stage": Stage.trained}
 
 
+def _build_fix_instructions(result: SanityCheckResult) -> str:
+    """Convert SanityCheckResult issues into a plan_feedback string for node_plan."""
+    lines = [
+        "CRITICAL FIXES REQUIRED based on post-validation quality check.",
+        "Address ALL of the following before proceeding:\n",
+    ]
+    for issue in result.issues:
+        if issue.severity in ("high", "medium"):
+            lines.append(f"• [{issue.severity.upper()}] {issue.category.replace('_', ' ').title()}")
+            lines.append(f"  Fix: {issue.suggested_fix}\n")
+    lines.append(
+        "Do NOT add new features. Focus ONLY on fixing the issues above. "
+        "Keep all other preprocessing steps unchanged."
+    )
+    return "\n".join(lines)
+
+
+def node_sanity_check(state: IntelliModelState) -> dict:
+    """Analyze validation metrics + code for leakage / scale-mismatch / overfitting."""
+    model_name = state.chosen_model or _best_model(state)
+    if not model_name or model_name not in (state.validation or {}):
+        return {"sanity_result": None, "sanity_accepted": None, "stage": Stage.sanity_checked}
+
+    vr = state.validation[model_name]
+    tt = state.task_type or TaskType.regression
+
+    preprocessing_code = ""
+    if state.preprocessing_code_path:
+        p = Path(state.preprocessing_code_path)
+        if p.exists():
+            preprocessing_code = p.read_text(encoding="utf-8", errors="replace")
+
+    validation_code = ""
+    if vr.code_path:
+        p = Path(vr.code_path)
+        if p.exists():
+            validation_code = p.read_text(encoding="utf-8", errors="replace")
+
+    result = diagnose_validation_quality(
+        vr.metrics, tt, preprocessing_code, validation_code,
+        model_name, profile=state.profile,
+    )
+    # Always reset sanity_accepted so gate can interrupt again after a fix cycle
+    return {"sanity_result": result, "sanity_accepted": None, "stage": Stage.sanity_checked}
+
+
+def gate_sanity_review(state: IntelliModelState) -> dict:
+    """HITL gate: show quality issues to user if found.
+
+    If no issues → pass through silently to gate_review.
+    If issues → interrupt; user can 'continue' or 'fix' (routes back to node_plan).
+    """
+    if not state.sanity_result or not state.sanity_result.has_issues:
+        return {}
+
+    # Already decided (e.g. resumed from checkpoint)
+    if state.sanity_accepted is not None:
+        return {}
+
+    decision = interrupt({
+        "type": "sanity_review",
+        "sanity": state.sanity_result.model_dump(),
+    })
+
+    if isinstance(decision, dict):
+        want_fix = bool(decision.get("fix", False))
+    else:
+        want_fix = str(decision).lower() in ("fix", "yes", "true")
+
+    if want_fix:
+        fix_feedback = _build_fix_instructions(state.sanity_result)
+        return {
+            "sanity_accepted": False,
+            "plan_feedback": fix_feedback,
+            "plan_approved": False,
+            "sanity_result": None,
+            # Reset validation so it re-runs against the fixed preprocessing
+            "validation": {},
+            "selected_for_validation": [],
+            "review_action": None,
+            "improvement_accepted": None,
+            "improvement": None,
+        }
+    return {"sanity_accepted": True}
+
+
 def node_register(state: IntelliModelState) -> dict:
     """Mark the artifact deployable. (Catalog/transform-cache: Phase 5.)"""
     return {
@@ -287,6 +390,30 @@ def node_reset_selection(state: IntelliModelState) -> dict:
 # ===========================================================================
 # Gate nodes (human-in-the-loop). interrupt() only when the decision is missing.
 # ===========================================================================
+def gate_plan_review(state: IntelliModelState) -> dict:
+    """HITL gate: show preprocessing plan to user.
+
+    User can either approve (proceed to execution) or send feedback (re-generate).
+    Loops back to ``node_plan`` when feedback is given.
+    """
+    if state.plan_approved:
+        return {}
+    decision = interrupt({
+        "type": "plan_review",
+        "plan": state.plan.model_dump() if state.plan else None,
+    })
+    if isinstance(decision, dict):
+        feedback = (decision.get("feedback") or "").strip() or None
+        approved = bool(decision.get("approved", False))
+    else:
+        approved = str(decision).lower() in ("approve", "approved", "yes", "true")
+        feedback = None
+
+    if approved:
+        return {"plan_approved": True, "plan_feedback": None}
+    return {"plan_approved": False, "plan_feedback": feedback}
+
+
 def gate_clarify(state: IntelliModelState) -> dict:
     rnd = state.clarifications[-1] if state.clarifications else None
     if rnd and rnd.questions and not rnd.answers:

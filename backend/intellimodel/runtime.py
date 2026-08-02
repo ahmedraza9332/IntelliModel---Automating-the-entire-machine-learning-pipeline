@@ -35,6 +35,8 @@ from .schemas import (
     PreprocessingPlan,
     PreprocessStep,
     Recommendations,
+    SanityCheckResult,
+    SanityIssue,
     Stage,
     TaskType,
     ValidationResult,
@@ -44,7 +46,7 @@ from .schemas import (
 _ALLOWED_STATE_TYPES = (
     IntelliModelState, DatasetProfile, ClarificationQuestion, ClarificationRound,
     PreprocessStep, PreprocessingPlan, ModelRec, Recommendations, ModelMetrics,
-    ValidationResult, ImprovementResult, TaskType, Stage,
+    ValidationResult, ImprovementResult, SanityIssue, SanityCheckResult, TaskType, Stage,
 )
 
 _DB_PATH = DATA_DIR / "intellimodel_graph.sqlite"

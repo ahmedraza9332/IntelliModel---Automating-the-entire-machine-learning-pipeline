@@ -31,9 +31,11 @@ class Stage(str, Enum):
     uploaded = "uploaded"
     profiled = "profiled"
     clarified = "clarified"
+    planned = "planned"
     preprocessed = "preprocessed"
     recommended = "recommended"
     validated = "validated"
+    sanity_checked = "sanity_checked"
     improved = "improved"
     trained = "trained"
     deployed = "deployed"
@@ -165,6 +167,25 @@ class ValidationResult(BaseModel):
 
 
 # ===========================================================================
+# Sanity check (post-validation quality gate)
+# ===========================================================================
+class SanityIssue(BaseModel):
+    """A single detected quality problem (leakage, scale mismatch, overfitting)."""
+    category: str          # e.g. "target_encoding_leakage", "scale_mismatch", "overfitting"
+    severity: str          # "high" | "medium" | "low"
+    description: str       # plain-English description for the user
+    evidence: str          # what in the metrics / code points to this
+    suggested_fix: str     # concrete action to take in the preprocessing plan
+
+
+class SanityCheckResult(BaseModel):
+    has_issues: bool
+    overall_severity: str  # "high" | "medium" | "low" | "none"
+    issues: List[SanityIssue] = Field(default_factory=list)
+    summary: str = ""
+
+
+# ===========================================================================
 # Improvement
 # ===========================================================================
 class ImprovementResult(BaseModel):
@@ -208,6 +229,8 @@ class IntelliModelState(BaseModel):
 
     # --- preprocessing ---
     plan: Optional[PreprocessingPlan] = None
+    plan_approved: bool = False
+    plan_feedback: Optional[str] = None
     preprocessing_code_path: Optional[str] = None
     processed_csv_path: Optional[str] = None
 
@@ -224,6 +247,10 @@ class IntelliModelState(BaseModel):
     # Drives routing in the graph; set via the HITL validation-review decision.
     wants_improvement: bool = False
     improvement: Optional[ImprovementResult] = None
+
+    # --- sanity check (post-validation quality gate) ---
+    sanity_result: Optional[SanityCheckResult] = None
+    sanity_accepted: Optional[bool] = None   # None=pending | True=continue | False=fix
 
     # --- HITL decisions (written by gate nodes when the user/agent resumes) ---
     # After validation review: "train" | "improve" | "rerecommend".

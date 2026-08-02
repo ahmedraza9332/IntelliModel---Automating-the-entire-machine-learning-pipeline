@@ -11,6 +11,7 @@ import Navbar from "@/components/landing/Navbar";
 import { getAuthMe, signInWithGoogle } from "@/api/client";
 import LandingPage from "@/pages/LandingPage";
 import PipelineView from "@/PipelineView";
+import HistoryPage from "@/pages/HistoryPage";
 
 const queryClient = new QueryClient();
 
@@ -43,10 +44,10 @@ function RequireAuth({ children }: { children: JSX.Element }) {
 
   if (checking) {
     return (
-      <div className="min-h-screen bg-[#0a0a0a] text-white flex items-center justify-center">
-        <div className="flex items-center gap-2 text-gray-300">
+      <div className="min-h-screen bg-white flex items-center justify-center">
+        <div className="flex items-center gap-2 text-gray-400">
           <Loader2 size={18} className="animate-spin" />
-          <span className="text-sm">Checking sign-in...</span>
+          <span className="text-sm">Checking sign-in…</span>
         </div>
       </div>
     );
@@ -54,17 +55,30 @@ function RequireAuth({ children }: { children: JSX.Element }) {
 
   if (!signedIn) {
     return (
-      <div className="min-h-screen bg-[#0a0a0a] text-white relative overflow-hidden">
+      <div className="min-h-screen bg-white text-gray-900 relative overflow-hidden">
         <Navbar />
+        {/* Subtle background accent matching the landing page */}
+        <div className="absolute -top-32 -right-32 w-[600px] h-[600px] bg-pulse-gradient opacity-10 blur-3xl rounded-full pointer-events-none" />
+        <div className="absolute -bottom-32 -left-32 w-[500px] h-[500px] bg-purple-200 opacity-20 blur-3xl rounded-full pointer-events-none" />
+
         <main className="relative min-h-screen flex items-center justify-center px-4">
-          <div className="w-full max-w-md rounded-2xl border border-white/[0.12] bg-white/[0.04] backdrop-blur-sm p-8 shadow-sm text-center">
-            <h1 className="text-2xl font-semibold text-white">Sign in required</h1>
-            <p className="mt-2 text-sm text-gray-300">Google sign in required.</p>
-            <div className="mt-6 flex justify-center">
+          <div className="w-full max-w-sm rounded-2xl border border-gray-200 bg-white shadow-elegant p-8 text-center">
+            {/* Chip */}
+            <div className="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-pulse-100 text-pulse-600 border border-pulse-200 mb-5">
+              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-pulse-500 text-white mr-1.5 text-[10px]">✦</span>
+              IntelliModel
+            </div>
+            <h1 className="text-2xl font-display font-bold text-gray-900 tracking-tight">
+              Sign in to continue
+            </h1>
+            <p className="mt-2 text-sm text-gray-500">
+              Use your Google account to access the ML pipeline.
+            </p>
+            <div className="mt-7 flex justify-center">
               {signingIn ? (
-                <div className="flex items-center gap-2 text-gray-300">
+                <div className="flex items-center gap-2 text-gray-500">
                   <Loader2 size={18} className="animate-spin" />
-                  <span className="text-sm">Signing you in...</span>
+                  <span className="text-sm">Signing you in…</span>
                 </div>
               ) : (
                 <GoogleLogin
@@ -124,6 +138,14 @@ export default function App() {
               element={
                 <RequireAuth>
                   <PipelineView />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/history"
+              element={
+                <RequireAuth>
+                  <HistoryPage />
                 </RequireAuth>
               }
             />

@@ -40,12 +40,12 @@ function json<T>(path: string, body: unknown, method = "POST"): Promise<T> {
 export type TaskType = "regression" | "classification" | "forecasting";
 
 export type Stage =
-  | "uploaded" | "starting" | "profiled" | "clarified" | "preprocessed"
-  | "recommended" | "validated" | "improved" | "trained" | "deployed" | "error";
+  | "uploaded" | "starting" | "profiled" | "clarified" | "planned" | "preprocessed"
+  | "recommended" | "validated" | "sanity_checked" | "improved" | "trained" | "deployed" | "error";
 
 export type AwaitingType =
-  | "clarify" | "model_selection" | "validation_review"
-  | "improvement_confirm" | "deploy" | null;
+  | "clarify" | "plan_review" | "model_selection" | "sanity_review"
+  | "validation_review" | "improvement_confirm" | "deploy" | null;
 
 export interface ModelRec {
   name: string;
@@ -81,9 +81,37 @@ export interface ImprovementInfo {
   run_error?: string | null;
 }
 
+export interface SanityIssue {
+  category: string;
+  severity: "high" | "medium" | "low";
+  description: string;
+  evidence: string;
+  suggested_fix: string;
+}
+
+export interface SanityCheckResult {
+  has_issues: boolean;
+  overall_severity: "high" | "medium" | "low" | "none";
+  issues: SanityIssue[];
+  summary: string;
+}
+
+export interface PreprocessStep {
+  step: number;
+  action: string;
+  columns: string[];
+  reason: string;
+}
+
+export interface PreprocessingPlan {
+  preprocessing_steps: PreprocessStep[];
+}
+
 export interface PendingPayload {
   type: string;
   questions?: ClarificationQuestion[];
+  plan?: PreprocessingPlan | null;
+  sanity?: SanityCheckResult | null;
   recommendations?: ModelRec[];
   validation?: Record<string, ValidationResult>;
   improvement?: ImprovementInfo | null;
@@ -148,6 +176,12 @@ export const getStatus = (jobId: string) => request<StatusResponse>(`/api/status
 export const submitClarification = (jobId: string, answers: Record<string, string>) =>
   json(`/api/clarify/${jobId}`, { answers });
 
+export const submitPlanReview = (jobId: string, approved: boolean, feedback?: string) =>
+  json(`/api/plan_review/${jobId}`, { approved, feedback: feedback ?? null });
+
+export const submitSanityReview = (jobId: string, fix: boolean) =>
+  json(`/api/sanity_review/${jobId}`, { fix });
+
 export const submitSelection = (jobId: string, models: string[]) =>
   json(`/api/select/${jobId}`, { models });
 
@@ -168,7 +202,71 @@ export const getFeatures = (jobId: string) => request<FeaturesResponse>(`/api/fe
 export const predict = (jobId: string, features: Record<string, unknown>, raw: boolean) =>
   json<PredictResponse>(`/api/predict/${jobId}`, { features, raw });
 
+export async function predictBatch(jobId: string, file: File): Promise<Blob> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API_BASE}/api/predict_batch/${jobId}`, {
+    method: "POST",
+    credentials: "include",
+    body: form,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try { const b = await res.json(); detail = b.detail ?? b.message ?? detail; } catch { /* */ }
+    throw new Error(detail);
+  }
+  return res.blob();
+}
+
 export const apiHealth = () => request<{ status: string }>("/api/health");
+
+// ─── History ───────────────────────────────────────────────────────────────
+export interface HistoryJob {
+  job_id: string;
+  dataset_name: string | null;
+  target_column: string | null;
+  goal: string | null;
+  task_type: TaskType | null;
+  stage: Stage;
+  model_name: string | null;
+  metrics: Record<string, number | boolean | null> | null;
+  artifact_path: string | null;
+  created_at: string;
+  trained_at: string | null;
+  update_count?: number;
+  last_retrained_at?: string | null;
+  busy?: boolean;
+}
+
+export interface RetrainResult {
+  improved: boolean;
+  old_metrics: Record<string, number>;
+  new_metrics: Record<string, number>;
+  delta: Record<string, number>;
+  message: string;
+  new_artifact_path: string | null;
+  error: string | null;
+}
+
+export interface RetrainStatusResponse {
+  job_id: string;
+  busy: boolean;
+  started: boolean;
+  result: RetrainResult | null;
+  error: string | null;
+}
+
+export const getHistory = () => request<HistoryJob[]>("/api/history");
+export const getHistoryJob = (jobId: string) => request<HistoryJob>(`/api/history/${jobId}`);
+
+export async function retrainModel(jobId: string, file: File): Promise<{ job_id: string; status: string }> {
+  const form = new FormData();
+  form.append("file", file);
+  return request(`/api/retrain/${jobId}`, { method: "POST", body: form });
+}
+
+export const getRetrainStatus = (jobId: string) =>
+  request<RetrainStatusResponse>(`/api/retrain_status/${jobId}`);
 
 // ─── Auth (unchanged) ──────────────────────────────────────────────────────
 export interface AuthUser {

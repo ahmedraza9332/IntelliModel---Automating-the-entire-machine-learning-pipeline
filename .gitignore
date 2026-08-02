@@ -34,6 +34,11 @@ htmlcov/
 .env.*
 !.env.example
 
+# ─── Logs (may contain request paths, filesystem paths, stack traces) ───────
+*.log
+backend/uvicorn.log
+Frontend/reasoning_feedback.jsonl
+
 # ─── IntelliModel — runtime / generated (API & agents) ──────────────────────
 # Per-job copies of datasets, preprocessing, validation, training, improvement
 backend/runs/
